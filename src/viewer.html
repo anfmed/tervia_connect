@@ -1,0 +1,37 @@
+<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Tervia Connect</title>
+<style>body{margin:0;background:#111;color:#eee;font:16px system-ui;text-align:center}canvas{max-width:100%;max-height:100vh;touch-action:none}form{margin-top:30vh}</style>
+<form id="f"><input id="c" inputmode="numeric" placeholder="One-time code" autofocus> <button>Connect</button><p id="e"></p></form>
+<canvas id="v" hidden></canvas>
+<script>
+let ws;
+const send = m => ws && ws.readyState === 1 && ws.send(m);
+f.onsubmit = ev => {
+  ev.preventDefault();
+  ws = new WebSocket((location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host);
+  ws.binaryType = 'blob';
+  ws.onopen = () => { send(c.value.trim()); send('n'); };
+  ws.onmessage = async m => {
+    const img = await createImageBitmap(m.data);
+    if (v.width !== img.width || v.height !== img.height) { v.width = img.width; v.height = img.height; }
+    v.getContext('2d').drawImage(img, 0, 0);
+    img.close(); f.hidden = true; v.hidden = false; send('n');
+  };
+  ws.onclose = () => { f.hidden = false; v.hidden = true; e.textContent = 'Disconnected. Check the code.'; };
+};
+const move = ev => {
+  const r = v.getBoundingClientRect(), k = n => Math.min(1, Math.max(0, n));
+  send(`m ${k((ev.clientX - r.left) / r.width)} ${k((ev.clientY - r.top) / r.height)}`);
+};
+v.onpointermove = move;
+v.onpointerdown = ev => { v.setPointerCapture(ev.pointerId); move(ev); send('d ' + ev.button); };
+v.onpointerup = v.onpointercancel = ev => send('u ' + Math.max(0, ev.button));
+v.oncontextmenu = ev => ev.preventDefault();
+v.addEventListener('wheel', ev => { ev.preventDefault(); send('w ' + Math.sign(ev.deltaY) * 2); }, {passive: false});
+for (const [type, m] of [['keydown', 'kd'], ['keyup', 'ku']])
+  addEventListener(type, ev => {
+    if (v.hidden) return;
+    ev.preventDefault();
+    send(m + ' ' + (ev.key === ' ' ? 'Space' : ev.key));
+  });
+</script>
