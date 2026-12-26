@@ -9,7 +9,7 @@ dialog img{width:150px;background:#fff;border-radius:12px}small{display:block;op
 <form id="f"><input id="c" inputmode="numeric" aria-label="One-time code" placeholder="One-time code"> <button>Connect</button> <label><input id="trust" type="checkbox"> Trust this device</label><p id="e" role="status"></p></form>
 <div id="bar" hidden><select id="sc" aria-label="Screen"></select><select id="q" aria-label="Quality"><option value="45">Data saver</option><option value="70" selected>Balanced</option><option value="90">Sharp</option></select>
 <textarea id="t" rows="1" style="width:auto" aria-label="Clipboard text" placeholder="Clipboard text"></textarea><button id="put">Send to host</button><button id="get">Get from host</button>
-<label>Send file <input id="up" type="file"></label><button id="ls">Host files</button><select id="dl" aria-label="Download file" hidden></select><span id="st" role="status"></span><span id="note" role="status"></span></div>
+<label>Send file <input id="up" type="file"></label><button id="ls">Host files</button><select id="dl" aria-label="Download file" hidden></select><input id="chat" aria-label="Chat message" placeholder="Chat, then Enter"><button id="full">Fullscreen</button><button id="keys">Keyboard</button><input id="kb" aria-label="Type on host" autocapitalize="off" autocomplete="off" style="width:60px" hidden><select id="keyset" aria-label="Send shortcut"><option value="">Shortcuts</option><option>Alt+Tab</option><option>Meta</option><option>Meta+d</option><option>Control+c</option><option>Control+v</option><option>Control+Shift+Escape</option></select><button id="shot">Screenshot</button><button id="rec">Record</button><button id="zoom">Actual size</button><span id="st" role="status"></span><span id="note" role="status"></span></div>
 <canvas id="v" hidden></canvas>
 <dialog id="welcome"><h2>Welcome!</h2><h3>Thank You for Choosing Our App</h3>
 <p>We're delighted to have you here! We hope you enjoy using the app and find it helpful. Your experience matters to us, and we'd love to hear your thoughts after you've had a chance to explore it.</p>
@@ -24,6 +24,40 @@ dialog img{width:150px;background:#fff;border-radius:12px}small{display:block;op
 <script src="/links.js"></script>
 <script>
 let ws, frames = 0, bytes = 0, incoming = null;
+let decoder = null, size = '', stamp = 0;
+function video(W, H, key, data) {
+  if (!decoder || decoder.state === 'closed' || size !== W + 'x' + H) {
+    if (!key) return;
+    if (decoder && decoder.state !== 'closed') decoder.close();
+    size = W + 'x' + H; v.width = W; v.height = H;
+    decoder = new VideoDecoder({ output: fr => { v.getContext('2d').drawImage(fr, 0, 0); fr.close(); }, error: err => { note.textContent = 'Video error: ' + err.message; ws.close(); } });
+    decoder.configure({ codec: 'avc1.420034', optimizeForLatency: true });
+  }
+  decoder.decode(new EncodedVideoChunk({ type: key ? 'key' : 'delta', timestamp: stamp += 16666, data }));
+}
+let pc = null, rtcOn = false, live = false, tries = 0;
+const vid = document.createElement('video'); vid.muted = true; vid.playsInline = true;
+function paint() {
+  if (!rtcOn) return;
+  if (v.width !== vid.videoWidth || v.height !== vid.videoHeight) { v.width = vid.videoWidth; v.height = vid.videoHeight; }
+  v.getContext('2d').drawImage(vid, 0, 0); frames++; vid.requestVideoFrameCallback(paint);
+}
+async function startRtc() {
+  if (!window.RTCPeerConnection || !vid.requestVideoFrameCallback) return;
+  pc = new RTCPeerConnection();
+  const peer = pc;
+  peer.addTransceiver('video', { direction: 'recvonly' });
+  peer.ontrack = e => { if ('jitterBufferTarget' in e.receiver) e.receiver.jitterBufferTarget = 0; vid.srcObject = new MediaStream([e.track]); vid.play().catch(() => {}); };
+  peer.onconnectionstatechange = () => {
+    if (peer !== pc) return;
+    const on = peer.connectionState === 'connected';
+    if (on === rtcOn) return;
+    rtcOn = on; send('rtc ' + (on ? 'on' : 'off')); if (on) vid.requestVideoFrameCallback(paint);
+  };
+  await peer.setLocalDescription(await peer.createOffer());
+  send('o ' + peer.localDescription.sdp);
+}
+const save = (blob, name) => { const a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = name; a.click(); setTimeout(() => URL.revokeObjectURL(a.href), 1000); };
 const send = m => ws && ws.readyState === 1 && ws.send(m);
 const store = (() => { try { return localStorage; } catch { return { getItem: () => null, setItem() {} }; } })();
 Links.refresh(store); setInterval(() => Links.refresh(store), 3600e3);
@@ -39,19 +73,24 @@ fbsend.onclick = () => {
 f.onsubmit = ev => {
   ev.preventDefault();
   ws = new WebSocket((location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host);
-  ws.onopen = () => { const code = c.value.trim(); send(code || 't ' + (store.getItem('device') || '')); if (code && trust.checked) send('p'); send('q ' + q.value); send('n'); };
+  ws.onopen = () => { const code = c.value.trim(); send(code || 't ' + (store.getItem('device') || '')); if (code && trust.checked) send('p'); send('q ' + q.value);
+    const go = ok => { if (ok) send('h264'); send('n'); };
+    startRtc().catch(() => {});
+    window.VideoDecoder ? VideoDecoder.isConfigSupported({ codec: 'avc1.420034' }).then(r => go(r.supported), () => go(false)) : go(false); };
   ws.onmessage = async m => {
     const d = m.data;
-    if (d === 'denied') { if (!c.value.trim()) store.setItem('device', ''); return; }
+    if (typeof d === 'string' && d.startsWith('a ')) return pc.setRemoteDescription({ type: 'answer', sdp: d.slice(2) });
+    if (d === 'denied') { live = false; if (!c.value.trim()) store.setItem('device', ''); return; }
     if (typeof d !== 'string' && incoming !== null) {
       const a = document.createElement('a'); a.href = URL.createObjectURL(d); a.download = incoming; a.click();
       setTimeout(() => URL.revokeObjectURL(a.href), 1000); incoming = null; return;
     }
-    if (d === '=') return setTimeout(send, 50, 'n');
+    if (d === '=') { live = true; tries = 0; f.hidden = true; v.hidden = bar.hidden = fbo.hidden = false; return setTimeout(send, rtcOn ? 10 : 50, 'n'); }
     if (typeof d === 'string') {
       if (d.startsWith('p ')) store.setItem('device', d.slice(2));
       else if (d.startsWith('F ')) incoming = d.slice(2);
       else if (d.startsWith('L ')) { const names = d.slice(2).split('\n').filter(Boolean); dl.replaceChildren(new Option(names.length ? 'Choose a file' : 'TerviaShare is empty', ''), ...names.map(n => new Option(n, n))); dl.hidden = false; }
+      else if (d.startsWith('C ')) note.textContent = 'Host: ' + d.slice(2);
       else if (d.startsWith('M ')) sc.replaceChildren(...Array.from({length: +d.slice(2)}, (_, i) => new Option('Screen ' + (i + 1), i)));
       else if (d.startsWith('c ')) t.value = d.slice(2);
       else if (d.startsWith('x ')) note.textContent = d.slice(2);
@@ -59,12 +98,18 @@ f.onsubmit = ev => {
       else if (d.startsWith('b ')) fbs.textContent = d === 'b 429' ? 'Too many messages. Wait a minute.' : 'Not sent. Please try again.';
       return;
     }
-    const img = await createImageBitmap(d);
-    if (v.width !== img.width || v.height !== img.height) { v.width = img.width; v.height = img.height; }
-    v.getContext('2d').drawImage(img, 0, 0); img.close();
-    frames++; bytes += d.size; f.hidden = true; v.hidden = bar.hidden = fbo.hidden = false; send('n');
+    const h = new DataView(await d.slice(0, 8).arrayBuffer());
+    const W = h.getUint16(0), H = h.getUint16(2);
+    while (decoder && decoder.state === 'configured' && decoder.decodeQueueSize > 2) await new Promise(r => setTimeout(r, 5));
+    if (h.getUint16(4) === 65535) video(W, H, h.getUint16(6) === 1, await d.slice(8).arrayBuffer());
+    else {
+      const img = await createImageBitmap(d.slice(8, d.size, 'image/jpeg'));
+      if (v.width !== W || v.height !== H) { v.width = W; v.height = H; }
+      v.getContext('2d').drawImage(img, h.getUint16(4), h.getUint16(6)); img.close();
+    }
+    frames++; bytes += d.size; live = true; tries = 0; f.hidden = true; v.hidden = bar.hidden = fbo.hidden = false; send('n');
   };
-  ws.onclose = () => { f.hidden = false; v.hidden = bar.hidden = fbo.hidden = true; e.textContent = 'Disconnected. Check the code.'; };
+  ws.onclose = () => { rtcOn = false; if (pc) pc.close(); pc = null; if (live && tries++ < 5) setTimeout(() => f.requestSubmit(), 2000); else live = false; if (decoder && decoder.state !== 'closed') decoder.close(); decoder = null; f.hidden = false; v.hidden = bar.hidden = fbo.hidden = true; e.textContent = 'Disconnected. Check the code.'; };
 };
 setInterval(() => { st.textContent = `${frames} FPS · ${Math.round(bytes / 1024)} KB/s`; frames = bytes = 0; }, 1000);
 sc.onchange = () => { send('s ' + sc.value); sc.blur(); };
@@ -73,8 +118,8 @@ ls.onclick = () => send('l');
 dl.onchange = () => { if (dl.value) send('r ' + dl.value); dl.value = ''; dl.blur(); };
 put.onclick = () => send('c ' + t.value);
 get.onclick = () => send('g');
-up.onchange = async () => {
-  const file = up.files[0]; if (!file) return;
+async function upload(file) {
+  if (!file || up.disabled || !ws || ws.readyState !== 1) return;
   up.disabled = true; send('f ' + file.name);
   for (let i = 0; i < file.size && ws.readyState === 1; i += 262144) {
     ws.send(await file.slice(i, i + 262144).arrayBuffer());
@@ -82,16 +127,49 @@ up.onchange = async () => {
     while (ws.bufferedAmount > 1e6 && ws.readyState === 1) await new Promise(r => setTimeout(r, 20));
   }
   send('fe'); up.value = ''; up.disabled = false;
+}
+up.onchange = () => upload(up.files[0]);
+addEventListener('dragover', ev => ev.preventDefault());
+addEventListener('drop', async ev => { ev.preventDefault(); if (!v.hidden) for (const file of ev.dataTransfer.files) await upload(file); });
+keyset.onchange = () => {
+  const keys = keyset.value ? keyset.value.split('+') : [];
+  keys.forEach(k => send('kd ' + k)); keys.reverse().forEach(k => send('ku ' + k));
+  keyset.value = ''; keyset.blur();
 };
+shot.onclick = () => v.toBlob(b => save(b, 'tervia-screenshot.png'));
+let recorder = null;
+rec.onclick = () => {
+  if (recorder) { recorder.stop(); return; }
+  const parts = [];
+  recorder = new MediaRecorder(v.captureStream(30));
+  recorder.ondataavailable = ev => parts.push(ev.data);
+  recorder.onstop = () => { save(new Blob(parts, { type: recorder.mimeType }), recorder.mimeType.includes('mp4') ? 'tervia-session.mp4' : 'tervia-session.webm'); recorder = null; rec.textContent = 'Record'; };
+  recorder.start(1000); rec.textContent = 'Stop recording';
+};
+zoom.onclick = () => { const actual = v.style.maxWidth !== 'none'; v.style.maxWidth = v.style.maxHeight = actual ? 'none' : ''; zoom.textContent = actual ? 'Fit to window' : 'Actual size'; };
 const move = ev => {
   const r = v.getBoundingClientRect(), k = n => Math.min(1, Math.max(0, n));
   send(`m ${k((ev.clientX - r.left) / r.width)} ${k((ev.clientY - r.top) / r.height)}`);
 };
 v.onpointermove = move;
+let hold, start;
+v.addEventListener('pointerdown', ev => {
+  if (ev.pointerType !== 'touch') return;
+  start = ev; hold = setTimeout(() => { send('u 0'); send('d 2'); send('u 2'); }, 600);
+});
+v.addEventListener('pointermove', ev => { if (start && Math.hypot(ev.clientX - start.clientX, ev.clientY - start.clientY) > 8) clearTimeout(hold); });
+for (const type of ['pointerup', 'pointercancel']) v.addEventListener(type, () => clearTimeout(hold));
 v.onpointerdown = ev => { document.activeElement.blur(); v.setPointerCapture(ev.pointerId); move(ev); send('d ' + ev.button); };
 v.onpointerup = v.onpointercancel = ev => send('u ' + Math.max(0, ev.button));
 v.oncontextmenu = ev => ev.preventDefault();
 v.addEventListener('wheel', ev => { ev.preventDefault(); send('w ' + Math.sign(ev.deltaY) * 2); }, {passive: false});
+chat.onkeydown = ev => { if (ev.key === 'Enter' && chat.value) { send('say ' + chat.value); note.textContent = 'You: ' + chat.value; chat.value = ''; } };
+full.onclick = () => document.documentElement.requestFullscreen?.();
+keys.onclick = () => { kb.hidden = false; kb.focus(); };
+const tap = k => { send('kd ' + k); send('ku ' + k); };
+kb.oninput = ev => { if (ev.isComposing) return; for (const ch of kb.value) tap(ch === ' ' ? 'Space' : ch); kb.value = ''; };
+kb.addEventListener('compositionend', () => { for (const ch of kb.value) tap(ch === ' ' ? 'Space' : ch); kb.value = ''; });
+kb.onkeydown = ev => { if (['Enter', 'Backspace'].includes(ev.key)) { ev.preventDefault(); tap(ev.key); } };
 for (const [type, m] of [['keydown', 'kd'], ['keyup', 'ku']])
   addEventListener(type, ev => {
     if (v.hidden || ev.target !== document.body || document.querySelector('dialog[open]')) return;

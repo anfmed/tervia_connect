@@ -7,11 +7,14 @@ use std::sync::{Arc, Mutex};
 use rustls::pki_types::PrivateKeyDer;
 use sha2::{Digest, Sha256};
 use std::time::Duration;
-use tervia_connect::{parse, Gate, Msg};
+use tervia_connect::{dirty_rect, parse, Gate, Msg};
 use tungstenite::Message;
 use xcap::Monitor;
 
 type Res = Result<(), Box<dyn std::error::Error>>;
+
+#[cfg_attr(not(windows), allow(dead_code))]
+mod rtc;
 
 type Ws = tungstenite::WebSocket<Replay>;
 
@@ -47,6 +50,46 @@ struct Host {
     generation: AtomicU64,
     data: PathBuf,
     share: PathBuf,
+    chat: Mutex<(u64, String)>,
+}
+
+impl Host {
+    fn log(&self, event: &str) {
+        println!("*** {event} ***");
+        let time = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+        let file = std::fs::File::options().create(true).append(true).open(self.data.join("log.txt"));
+        if let Err(e) = file.and_then(|mut f| writeln!(f, "{time} {event}")) {
+            eprintln!("log: {e}");
+        }
+    }
+}
+
+fn doctor(addr: &str) {
+    let show = |name: &str, result: Result<(), String>| match result {
+        Ok(()) => println!("OK    {name}"),
+        Err(e) => println!("FAIL  {name}: {e}"),
+    };
+    let capture = Monitor::all().and_then(|m| m.first().map(|m| m.capture_image()).transpose());
+    show("screen capture", match capture {
+        Ok(Some(_)) => Ok(()),
+        Ok(None) => Err("no monitor found".into()),
+        Err(e) => Err(format!("{e} (check screen recording permission)")),
+    });
+    show("mouse and keyboard", Enigo::new(&Settings::default()).map(drop).map_err(|e| e.to_string()));
+    #[cfg(windows)]
+    show("hardware H.264", tervia_connect::h264::Encoder::new(1280, 720, 8_000_000)
+        .and_then(|mut e| {
+            let frame = tervia_connect::to_nv12(&vec![0; 1280 * 720 * 4], 1280 * 4, 1280, 720);
+            for _ in 0..30 {
+                if !e.encode(&frame)?.0.is_empty() {
+                    return Ok(());
+                }
+            }
+            Err(windows::core::Error::from(windows::Win32::Media::MediaFoundation::MF_E_UNEXPECTED))
+        })
+        .map_err(|e| format!("{e} (JPEG will be used)")));
+    show("clipboard", arboard::Clipboard::new().map(drop).map_err(|e| e.to_string()));
+    show(addr, TcpListener::bind(addr).map(drop).map_err(|e| format!("{e} (port busy or wrong IP)")));
 }
 
 fn random<const N: usize>() -> Result<[u8; N], String> {
@@ -83,6 +126,10 @@ fn main() -> Res {
     let view_only = args.iter().any(|a| a == "--view-only");
     let addr = args.iter().find(|a| !a.starts_with("--")).map_or("127.0.0.1:7443", |a| a.as_str());
     let host_name = addr.rsplit_once(':').map_or(addr, |p| p.0).trim_matches(['[', ']']);
+    if args.iter().any(|a| a == "--doctor") {
+        doctor(addr);
+        return Ok(());
+    }
     let https = args.iter().any(|a| a == "--https") || !(host_name.starts_with("127.") || host_name == "localhost");
 
     let home = PathBuf::from(std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME")).ok_or("no home folder")?);
@@ -94,9 +141,9 @@ fn main() -> Res {
     let code = format!("{:08}", u32::from_le_bytes(random()?) % 100_000_000);
     println!("Developed by: Aethryon Labs\nDeveloper: Md. Shakil Hossain");
     println!("Tervia Connect: {}://{addr}\nOne-time code: {code}", if https { "https" } else { "http" });
-    println!("Type then Enter: k = disconnect all and lock, u = unlock, r = forget paired devices");
+    println!("Type then Enter: k = disconnect all and lock, u = unlock, r = forget paired devices, say <text> = chat");
 
-    let host = Arc::new(Host { gate: Mutex::new(Gate::new(code)), view_only, locked: false.into(), generation: 0.into(), data, share });
+    let host = Arc::new(Host { gate: Mutex::new(Gate::new(code)), view_only, locked: false.into(), generation: 0.into(), data, share, chat: Mutex::default() });
     let console = host.clone();
     std::thread::spawn(move || {
         for line in std::io::stdin().lines().map_while(Result::ok) {
@@ -110,7 +157,11 @@ fn main() -> Res {
                     }
                     console.generation.fetch_add(1, SeqCst);
                 }
-                _ => {}
+                text => {
+                    if let (Some(text), Ok(mut chat)) = (text.strip_prefix("say "), console.chat.lock()) {
+                        *chat = (chat.0 + 1, text.to_string());
+                    }
+                }
             }
         }
     });
@@ -128,6 +179,7 @@ fn main() -> Res {
 fn serve(tcp: TcpStream, tls: Option<Arc<rustls::ServerConfig>>, host: &Host) -> Res {
     tcp.set_read_timeout(Some(Duration::from_secs(30)))?;
     let peer = tcp.peer_addr()?;
+    let local = tcp.local_addr()?.ip();
     let mut s: Box<dyn Stream> = match tls {
         Some(c) => Box::new(rustls::StreamOwned::new(rustls::ServerConnection::new(c)?, tcp)),
         None => Box::new(tcp),
@@ -167,19 +219,21 @@ fn serve(tcp: TcpStream, tls: Option<Arc<rustls::ServerConfig>>, host: &Host) ->
             None => host.gate.lock().map_err(|_| "lock")?.check(first),
         };
     if !allowed {
-        eprintln!("rejected {peer}");
+        host.log(&format!("REJECTED {peer}"));
         ws.send(Message::Text("denied".into()))?;
         return Ok(());
     }
-    println!("*** CONNECTED: {peer} ***");
-    let result = session(&mut ws, host);
-    println!("*** DISCONNECTED: {peer} ***");
+    host.log(&format!("CONNECTED {peer}"));
+    let result = session(&mut ws, host, local);
+    host.log(&format!("DISCONNECTED {peer}"));
     result
 }
 
-fn session(ws: &mut Ws, host: &Host) -> Res {
+#[cfg_attr(not(windows), allow(unused_variables, unused_assignments))]
+fn session(ws: &mut Ws, host: &Host, local: std::net::IpAddr) -> Res {
     let view_only = host.view_only;
     let generation = host.generation.load(SeqCst);
+    let mut seen = host.chat.lock().map_err(|_| "lock")?.0;
     let mut monitors = Monitor::all()?;
     if monitors.is_empty() {
         return Err("no monitor".into());
@@ -189,10 +243,20 @@ fn session(ws: &mut Ws, host: &Host) -> Res {
     let mut input = Enigo::new(&Settings::default())?;
     let (mut quality, mut prev) = (70u8, Vec::new());
     let mut file: Option<std::fs::File> = None;
+    let mut h264 = false;
+    let mut link: Option<rtc::Link> = None;
+    let mut rtc_on = false;
+    #[cfg(windows)]
+    let mut encoder: Option<(u16, u16, u8, tervia_connect::h264::Encoder)> = None;
     loop {
         let m = ws.read()?;
         if generation != host.generation.load(SeqCst) {
             return Ok(());
+        }
+        let chat = host.chat.lock().map_err(|_| "lock")?.clone();
+        if chat.0 != seen {
+            seen = chat.0;
+            ws.send(Message::Text(format!("C {}", chat.1)))?;
         }
         if let Message::Binary(chunk) = &m {
             if let Some(f) = file.as_mut().filter(|_| !view_only) {
@@ -214,6 +278,23 @@ fn session(ws: &mut Ws, host: &Host) -> Res {
         let monitor = &mut monitors[screen];
         match msg {
             Msg::Screen(_) => {}
+            Msg::Offer(sdp) => match rtc::start(&sdp, local) {
+                Ok((answer, new)) => {
+                    link = Some(new);
+                    ws.send(Message::Text(format!("a {answer}")))?;
+                }
+                Err(e) => host.log(&format!("WEBRTC failed: {e}")),
+            },
+            Msg::Rtc(on) => {
+                rtc_on = on && cfg!(windows) && link.is_some();
+                prev.clear();
+                #[cfg(windows)]
+                {
+                    encoder = None;
+                }
+            }
+            Msg::H264 => h264 = cfg!(windows),
+            Msg::Chat(text) => host.log(&format!("CHAT {text}")),
             Msg::Pair => {
                 let token = hex(&random::<16>()?);
                 let mut list = std::fs::File::options().create(true).append(true).open(host.data.join("devices"))?;
@@ -243,12 +324,64 @@ fn session(ws: &mut Ws, host: &Host) -> Res {
                 std::thread::sleep(Duration::from_millis(15));
                 let img = monitor.capture_image()?;
                 let (w, h) = (u16::try_from(img.width())?, u16::try_from(img.height())?);
-                let mut jpg = Vec::new();
-                if img.as_raw() == &prev {
+                let (full_w, full_h) = (w, h);
+                let stride = full_w as usize * 4;
+                let Some((x, y, w, h)) = dirty_rect(&prev, img.as_raw(), full_w.into(), full_h.into()) else {
                     ws.send(Message::Text("=".into()))?;
                     continue;
+                };
+                #[cfg(windows)]
+                if link.as_ref().is_some_and(|l| l.keyframe.swap(false, SeqCst)) {
+                    encoder = None;
+                    prev.clear();
                 }
-                jpeg_encoder::Encoder::new(&mut jpg, quality).encode(img.as_raw(), w, h, jpeg_encoder::ColorType::Rgba)?;
+                #[cfg(windows)]
+                if h264 || rtc_on {
+                    let (ew, eh) = (full_w & !1, full_h & !1);
+                    let bitrate = match quality { 0..=50 => 3_000_000, 51..=80 => 8_000_000, _ => 16_000_000 };
+                    let encoded = (|| {
+                        if !matches!(&encoder, Some((a, b, q, _)) if (*a, *b, *q) == (ew, eh, quality)) {
+                            encoder = Some((ew, eh, quality, tervia_connect::h264::Encoder::new(ew.into(), eh.into(), bitrate)?));
+                        }
+                        let nv12 = tervia_connect::to_nv12(img.as_raw(), stride, ew.into(), eh.into());
+                        encoder.as_mut().map(|e| e.3.encode(&nv12)).transpose()
+                    })();
+                    match encoded {
+                        Ok(Some((data, key))) if !data.is_empty() => {
+                            if let Some(l) = link.as_ref().filter(|_| rtc_on) {
+                                l.send(data);
+                                ws.send(Message::Text("=".into()))?;
+                                prev = img.into_raw();
+                                continue;
+                            }
+                            let mut out: Vec<u8> = [ew, eh, u16::MAX, u16::from(key)].iter().flat_map(|n| n.to_be_bytes()).collect();
+                            out.extend(data);
+                            ws.send(Message::Binary(out))?;
+                            prev = img.into_raw();
+                            continue;
+                        }
+                        // Held by the encoder: ask again without marking the frame as sent.
+                        Ok(_) => {
+                            ws.send(Message::Text("=".into()))?;
+                            continue;
+                        }
+                        Err(e) => {
+                            host.log(&format!("H264 unavailable, using JPEG: {e}"));
+                            h264 = false;
+                            rtc_on = false;
+                            prev.clear();
+                            ws.send(Message::Text("=".into()))?;
+                            continue;
+                        }
+                    }
+                }
+                let mut part = Vec::with_capacity(w * h * 4);
+                for row in img.as_raw().chunks_exact(stride).skip(y).take(h) {
+                    part.extend_from_slice(&row[x * 4..(x + w) * 4]);
+                }
+                // Header: full width, full height, left, top. Then the JPEG of the changed area.
+                let mut jpg: Vec<u8> = [full_w, full_h, x as u16, y as u16].iter().flat_map(|n| n.to_be_bytes()).collect();
+                jpeg_encoder::Encoder::new(&mut jpg, quality).encode(&part, w as u16, h as u16, jpeg_encoder::ColorType::Rgba)?;
                 ws.send(Message::Binary(jpg))?;
                 prev = img.into_raw();
             }
@@ -268,6 +401,7 @@ fn session(ws: &mut Ws, host: &Host) -> Res {
                         let bytes = std::fs::read(path)?;
                         ws.send(Message::Text(format!("F {name}")))?;
                         ws.send(Message::Binary(bytes))?;
+                        host.log(&format!("DOWNLOAD {name}"));
                     }
                     _ => ws.send(Message::Text("x File missing or over 100 MB".into()))?,
                 }
@@ -276,7 +410,10 @@ fn session(ws: &mut Ws, host: &Host) -> Res {
                 let home = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME")).ok_or("no home folder")?;
                 let path = std::path::Path::new(&home).join("Downloads").join(name);
                 match std::fs::File::options().write(true).create_new(true).open(&path) {
-                    Ok(f) => file = Some(f),
+                    Ok(f) => {
+                        host.log("UPLOAD started");
+                        file = Some(f);
+                    }
                     Err(e) => ws.send(Message::Text(format!("x File not saved: {e}")))?,
                 }
             }
