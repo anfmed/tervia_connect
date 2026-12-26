@@ -3,4 +3,6 @@ Lightweight open-source remote desktop in Rust.
 
 Run: `tervia-connect [ip:port] [--view-only]`, then open the printed address.
 
-Traffic is not encrypted by this version: use it only on localhost or inside Tailscale/WireGuard.
+
+Non-loopback addresses use HTTPS with a self-signed certificate: compare the printed fingerprint in the browser warning.
+Files in `Downloads/TerviaShare` can be downloaded by a connected viewer.
